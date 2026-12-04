@@ -12,7 +12,7 @@
 // Outside the grader's container, MAKEFUN_OUTPUT_DIR stands in for /output:
 //   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
 
-import { cpSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { closeSync, lstatSync, openSync, readdirSync, readSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -22,10 +22,70 @@ import { DOSSIER_MAX_BYTES, DOSSIER_MAX_IMAGES, DossierError, GAME_PATH_MAX_BYTE
 const here = fileURLToPath(new URL('.', import.meta.url));
 const out = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
-mkdirSync(out, { recursive: true });
-cpSync(join(here, 'game'), join(out, 'game'), { recursive: true });
-mkdirSync(join(out, 'screenshots'), { recursive: true });
-if (existsSync(join(here, 'screenshots'))) cpSync(join(here, 'screenshots'), join(out, 'screenshots'), { recursive: true });
+// ---- pre-flight validation, written for this entry (not part of the kit starter) ----
+
+const SHOT_MAX_BYTES = 262144;
+
+function fail(message: string): never {
+  console.error(`main.ts: pre-flight check failed: ${message}`);
+  process.exit(1);
+}
+
+/** Walk a directory and return every file under it, as paths relative to that directory. */
+function listFiles(dir: string, rel = ''): string[] {
+  const found: string[] = [];
+  for (const entry of readdirSync(join(dir, rel), { withFileTypes: true })) {
+    const path = rel === '' ? entry.name : `${rel}/${entry.name}`;
+    if (entry.isDirectory()) found.push(...listFiles(dir, path));
+    else if (entry.isFile()) found.push(path);
+  }
+  return found;
+}
+
+/**
+ * Check the entry before anything is copied: every screenshot named in shots.json must exist
+ * and fit the 256 KiB cap, and game/ must hold its index.html plus the files the dossier will
+ * count. A missing or oversized file stops the build here with the file's name, instead of a
+ * bare copy error or a dossier refusal further down the line.
+ */
+function validateEntry(): { gameFiles: string[]; shotFiles: string[] } {
+  const gameDir = join(here, 'game');
+  if (!existsSync(join(gameDir, 'index.html'))) fail("game/index.html is missing (the page a browser opens, at game's root)");
+  const gameFiles = listFiles(gameDir);
+  if (gameFiles.length === 0) fail('game/ holds no files');
+  const shotsPath = join(here, 'shots.json');
+  if (!existsSync(shotsPath)) fail('shots.json is missing (it lists the screenshots in screenshots/)');
+  let shots: { name: string }[];
+  try {
+    shots = JSON.parse(readFileSync(shotsPath, 'utf8')) as { name: string }[];
+  } catch {
+    fail('shots.json is not valid JSON');
+  }
+  const shotFiles: string[] = [];
+  for (const shot of shots!) {
+    const path = join(here, 'screenshots', shot.name);
+    if (!existsSync(path)) fail(`screenshots/${shot.name} is missing (listed in shots.json)`);
+    const bytes = statSync(path).size;
+    if (bytes > SHOT_MAX_BYTES) {
+      fail(`screenshots/${shot.name} is ${bytes.toLocaleString('en-US')} bytes (max ${SHOT_MAX_BYTES.toLocaleString('en-US')})`);
+    }
+    shotFiles.push(shot.name);
+  }
+  if (shotFiles.length === 0) fail('shots.json lists no screenshots (the first by name is the cover)');
+  return { gameFiles, shotFiles };
+}
+
+const { gameFiles, shotFiles } = validateEntry();
+
+try {
+  mkdirSync(out, { recursive: true });
+  cpSync(join(here, 'game'), join(out, 'game'), { recursive: true });
+  mkdirSync(join(out, 'screenshots'), { recursive: true });
+  if (existsSync(join(here, 'screenshots'))) cpSync(join(here, 'screenshots'), join(out, 'screenshots'), { recursive: true });
+} catch (err) {
+  console.error(`main.ts: could not copy the entry into ${out}: ${err instanceof Error ? err.message : String(err)}`);
+  process.exit(1);
+}
 
 // The scorer's own caps (reference/gate.json): only text_max_bytes shapes the bytes; the others refuse an entry the
 // scorer would refuse (more than 4 screenshots or one over 256 KiB; more than 993 files in game/ or 48 MiB of game
@@ -49,6 +109,12 @@ try {
   // grader keeps a run's output from you, so a local run (above) is where you read this before you submit.
   console.error(refusalReport(out, 'game', caps, err));
   process.exitCode = 1;
+}
+
+// One line at the end of a good build: how much went in and how big the dossier came out.
+if (existsSync(join(out, 'dossier.json'))) {
+  const dossierBytes = statSync(join(out, 'dossier.json')).size;
+  console.log(`main.ts: built ${gameFiles.length + shotFiles.length} files (${gameFiles.length} game, ${shotFiles.length} screenshots), dossier.json ${dossierBytes.toLocaleString('en-US')} bytes`);
 }
 
 // ---- dossier refusals: this block is the same in every make.fun game and app kit's main.ts ----
